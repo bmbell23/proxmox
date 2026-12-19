@@ -13,18 +13,30 @@ this page covers what isn't.
 fenway is on pve01's own SSD: good for "I broke it", useless if pve01 dies. boston is the proxmox host's disk,
 another machine, so it covers a dead pve01 (boston has no redundancy of its own: see agent-bus thread 008).
 
-**Status 2026-10-03:** both jobs exist (`bin/pve01 jobs`). The first fenway copy of 201–203 finished at 04:18. The weekly boston job can't write yet: pve01 mounts boston read-only (#57). Token in Vaultwarden and the restore test: still open.
+**Status 2026-10-03:** both jobs exist (`bin/pve01 jobs`); split into one job per VM on #94. The first fenway copy of 201–203 finished at 04:18. The weekly boston job can't write yet: pve01 mounts boston read-only (#57). Token in Vaultwarden and the restore test: still open.
 
 ## 1. The backup jobs (Brandon, root on pve01, once)
+One job per VM, staggered, with a bandwidth cap (#94). Never snapshot all three etcd members at once: they share
+one DRAM-less SSD with the PBS datastore, and on 2026-12-01 the back-to-back 201/202/203 snapshots starved etcd of
+fsyncs until k3s01 lost leader election and Rancher went down. One member at a time leaves two healthy for quorum.
 ```bash
-pvesh create /cluster/backup --id k3s-nightly-fenway --schedule '02:30' --vmid 201,202,203 \
-  --storage fenway-pbs --mode snapshot --enabled 1 --notes-template '{{guestname}}'
-pvesh create /cluster/backup --id k3s-weekly-boston --schedule 'sun 03:30' --vmid 201,202,203 \
-  --storage boston-backups --mode snapshot --compress zstd --prune-backups keep-last=2 \
-  --enabled 1 --notes-template '{{guestname}}'
-cat /etc/pve/jobs.cfg                  # both jobs listed
-vzdump 201 202 203 --storage fenway-pbs --mode snapshot   # first copy now, instead of waiting for 02:30
+B='--storage fenway-pbs --mode snapshot --bwlimit 51200 --enabled 1 --notes-template {{guestname}}'   # 50 MiB/s
+pvesh create /cluster/backup --id k3s-nightly-fenway-201 --schedule '02:30' --vmid 201 $B
+pvesh create /cluster/backup --id k3s-nightly-fenway-202 --schedule '02:45' --vmid 202 $B
+pvesh create /cluster/backup --id k3s-nightly-fenway-203 --schedule '03:00' --vmid 203 $B
+W='--storage boston-backups --mode snapshot --compress zstd --prune-backups keep-last=2 --bwlimit 51200 --enabled 1 --notes-template {{guestname}}'
+pvesh create /cluster/backup --id k3s-weekly-boston-201 --schedule 'sun 03:30' --vmid 201 $W
+pvesh create /cluster/backup --id k3s-weekly-boston-202 --schedule 'sun 03:50' --vmid 202 $W
+pvesh create /cluster/backup --id k3s-weekly-boston-203 --schedule 'sun 04:10' --vmid 203 $W
+pvesh delete /cluster/backup/k3s-nightly-fenway   # the old all-three jobs; their backups stay on the storage
+pvesh delete /cluster/backup/k3s-weekly-boston
+cat /etc/pve/jobs.cfg                  # six k3s-* jobs, one vmid each, bwlimit 51200
 ```
+- The nightly copies are incremental (about 2.3 GiB read each, ~97% reused), so 50 MiB/s is under a minute per VM
+  and 15 minutes apart is plenty of room. The weekly boston copies are full reads, hence 20 minutes apart.
+- How to tell it worked: the k3s journal's nightly 09:xx UTC burst of etcd `apply request took too long` lines
+  (20–50 a night before the change, 3,635 on 2026-12-01) shrinks, `systemctl show k3s -p NRestarts` stays put,
+  and `argocd-repo-server` stops gaining restarts. Peter checks it for a week and records it on #94.
 - fenway already prunes to the last 3 per VM (PBS `fenway-prune`, PVE01.md step 6), so the nightly job sets no pruning of its own.
 - The VMs have no qemu-guest-agent (`systemctl is-active qemu-guest-agent`: inactive), so a snapshot backup is
   crash-consistent, like pulling the plug. etcd copes with that, and the k3s snapshot files inside are complete copies anyway.
